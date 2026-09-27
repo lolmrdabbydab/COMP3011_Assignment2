@@ -4,7 +4,7 @@
  * 
  * Authors:
  *   1. Simon Ratcliffe, in collaboration with GPT-5.6 Terra
- *   2. <student name and student number insert here upon modification>
+ *   2. Thai Le, a1919965
  *
  * Copyright 2026 Simon Ratcliffe
  */
@@ -45,6 +45,7 @@ public class VideoPlayerApp extends Application {
 
         controller = new VideoPlayerController(
                 commandLineController.isAudioRequested(),
+                commandLineController.getFrameProcessorOptions(),
                 this::setVideoSize);
 
         Scene scene = new Scene(controller.getView().getRoot());
