@@ -17,9 +17,6 @@ import java.util.Queue;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
-import org.bytedeco.javacv.FFmpegFrameGrabber;
-import org.bytedeco.javacv.Frame;
-import org.bytedeco.javacv.FrameGrabber;
 import org.bytedeco.javacv.JavaFXFrameConverter;
 
 import javafx.animation.AnimationTimer;
@@ -30,9 +27,9 @@ import javafx.scene.image.Image;
  * The model part of the video player model-view-controller architecture.
  *
  * <p>
- * Owns the FFmpeg decoder, playback clock, seeking logic, audio scheduling,
- * and frame processing - which it all manages through cooperative multi-tasking
- * on a single thread. It publishes decoded frames and playback state through
+ * Owns the playback clock, seeking logic and audio scheduling, all run on the
+ * JavaFX thread. Decoding, frame processing and image conversion are delegated
+ * to a {@link PlaybackEngine}. It publishes decoded frames and playback state through
  * callbacks supplied by its owning {@link VideoPlayerController}, keeping it
  * decoupled from the JavaFX view.
  * </p>
@@ -42,7 +39,10 @@ public class VideoPlayerModel {
     private static final long FIVE_SECONDS_US = 5_000_000L;
     private static final long AUDIO_LEAD_NS = 30_000_000L;
 
-    private final List<FrameProcessor> frameProcessors;
+    private static final String ENGINE_PROPERTY = "videoplayer.engine";
+    private static final String SINGLE_THREADED_ENGINE = "single-threaded";
+
+    private final PlaybackEngine<Image> engine;
     private final Queue<PendingAudio> pendingAudio = new ArrayDeque<>();
     private final BiConsumer<Integer, Integer> videoSizeChangedHandler;
     private final Consumer<Image> frameReadyHandler;
@@ -66,8 +66,6 @@ public class VideoPlayerModel {
     };
 
     private File videoFile; // Path to the media that comes from the command line
-    private FFmpegFrameGrabber grabber; // This is the 3rd party video media decoder. It deals in JavaCV Frame objects.
-    private JavaFXFrameConverter converter; // Takes Frame objects to JavaFX Image objects, which can be put on screen.
     private AudioPlayer audioPlayer; // This is ours. It has some real time buffering smarts.
     private PreparedFrame preparedFrame; // Ours, but is just an Image with some meta-data added.
     private boolean prepareNextFrameQueued; // True only when the event loop needs to call our prepareNextFrame method.
@@ -75,13 +73,11 @@ public class VideoPlayerModel {
     private boolean pauseRequested;
     private boolean audioOutputEnabled;
     private boolean audioAvailable;
-    private boolean frameProcessorsInitialised;
     private long currentTimestampUs;
     private long videoDurationUs = NO_SEEK_REQUEST;
     private int videoFrameDurationUs;
     private double frameRate;
     private int intFrameRate;
-    private int totalVideoFrames;
     private long firstTimestampUs = NO_SEEK_REQUEST;
     private long logicalPlaybackBaseUs;
     private long playbackStartNs;
@@ -103,9 +99,20 @@ public class VideoPlayerModel {
         this.playbackStateChangedHandler = playbackStateChangedHandler;
         this.audioOutputStateChangedHandler = audioOutputStateChangedHandler;
         // Built once, in command-line order, so each effect's instance index & random seed match the reference
-        this.frameProcessors = frameProcessorOptions.stream()
+        List<FrameProcessor> frameProcessors = frameProcessorOptions.stream()
                 .map(FrameProcessorOption::createFrameProcessor)
                 .toList();
+        this.engine = createPlaybackEngine(frameProcessors);
+    }
+
+    // Engine chosen by system property, not a CLI option, so the help text stays exactly as specified
+    private static PlaybackEngine<Image> createPlaybackEngine(List<FrameProcessor> frameProcessors) {
+        String engineName = System.getProperty(ENGINE_PROPERTY, SINGLE_THREADED_ENGINE);
+        if (SINGLE_THREADED_ENGINE.equals(engineName)) {
+            return new SingleThreadedEngine<>(frameProcessors, JavaFXFrameConverter::new);
+        }
+        throw new IllegalArgumentException(
+                "Unknown " + ENGINE_PROPERTY + " '" + engineName + "', expected '" + SINGLE_THREADED_ENGINE + "'");
     }
 
     public void play(File file) {
@@ -197,7 +204,7 @@ public class VideoPlayerModel {
         }
 
         try {
-            grabber.setTimestamp(grabTimestampUs);
+            engine.seek(grabTimestampUs);
             resetPlaybackClock(logicalTimestampUs);
             flushAudioOutput();
             prepareNextFrame();
@@ -231,34 +238,21 @@ public class VideoPlayerModel {
     }
 
     private void openPlaybackResources(long startTimestampUs) throws Exception {
-        converter = new JavaFXFrameConverter();
-        grabber = new FFmpegFrameGrabber(videoFile);
-        grabber.setImageMode(FrameGrabber.ImageMode.COLOR);
-        grabber.setSampleMode(FrameGrabber.SampleMode.SHORT);
-        grabber.start();
+        PlaybackEngine.MediaInfo media = engine.open(videoFile, startTimestampUs);
 
-        notifyVideoSizeChanged(grabber.getImageWidth(), grabber.getImageHeight());
+        notifyVideoSizeChanged(media.imageWidth(), media.imageHeight());
 
-        frameRate = grabber.getFrameRate();
+        frameRate = media.frameRate();
         intFrameRate = (int) Math.round(frameRate);
-        videoFrameDurationUs = frameRate > 0
-                ? (int) Math.round(1_000_000.0 / frameRate)
-                : 0;
-        totalVideoFrames = grabber.getLengthInVideoFrames();
-
-        long durationUs = grabber.getLengthInTime();
-        videoDurationUs = durationUs > 0
-                ? durationUs
+        videoFrameDurationUs = media.videoFrameDurationUs();
+        videoDurationUs = media.durationUs() > 0
+                ? media.durationUs()
                 : NO_SEEK_REQUEST;
 
-        audioAvailable = grabber.hasAudio();
+        audioAvailable = media.hasAudio();
         audioPlayer = new AudioPlayer();
         if (audioAvailable) {
-            audioPlayer.open(grabber.getSampleRate(), grabber.getAudioChannels());
-        }
-
-        if (startTimestampUs > 0) {
-            grabber.setTimestamp(startTimestampUs);
+            audioPlayer.open(media.sampleRate(), media.audioChannels());
         }
     }
 
@@ -293,65 +287,34 @@ public class VideoPlayerModel {
     }
 
     private PreparedFrame readNextVideoFrame() throws Exception {
-        while (playbackOpen) {
-            Frame frame = grabFrame();
-            if (frame == null) {
+        PlaybackEngine.DecodedFrame<Image> frame = engine.pollFrame();
+        if (frame == null) {
+            if (engine.isEndOfMedia()) {
                 finishPlayback();
-                return null;
             }
-
-            long timestampUs = grabber.getTimestamp();
-            if (audioAvailable && frame.samples != null) {
-                queueAudio(timestampUs, frame);
-            }
-
-            if (frame.image == null) {
-                continue;
-            }
-
-            if (!frameProcessorsInitialised) {
-                initialiseFrameProcessors(new InfoVideo(
-                        mediaName(videoFile),
-                        totalVideoFrames,
-                        frame.imageWidth,
-                        frame.imageHeight,
-                        frame.imageDepth,
-                        frame.imageChannels,
-                        frame.imageStride,
-                        frameRate,
-                        intFrameRate,
-                        videoFrameDurationUs,
-                        grabber.getPixelFormat()));
-                frameProcessorsInitialised = true;
-            }
-
-            if (firstTimestampUs == NO_SEEK_REQUEST) {
-                firstTimestampUs = timestampUs;
-                playbackStartNs = System.nanoTime();
-                if (pauseRequested) {
-                    pauseStartedNs = playbackStartNs;
-                }
-            }
-
-            int frameNumber = grabber.getFrameNumber();
-            InfoFrame info = new InfoFrame(frameNumber, timestampUs);
-            processFrame(frame, info);
-
-            Image image = converter.convert(frame);
-            long relativeTimestampUs = Math.max(0, timestampUs - firstTimestampUs);
-            long logicalTimestampUs = logicalPlaybackBaseUs + relativeTimestampUs;
-            long targetTimeNs = playbackStartNs + relativeTimestampUs * 1_000L;
-
-            return new PreparedFrame(
-                    image,
-                    frameNumber,
-                    timestampUs,
-                    logicalTimestampUs,
-                    targetTimeNs,
-                    System.nanoTime());
+            return null;
         }
 
-        return null;
+        // Audio due before the anchor is written in one burst & stays queued, so the anchor sets audio latency
+        if (firstTimestampUs == NO_SEEK_REQUEST) {
+            firstTimestampUs = frame.timestampUs();
+            playbackStartNs = frame.clockAnchorNs();
+            if (pauseRequested) {
+                pauseStartedNs = playbackStartNs;
+            }
+        }
+
+        long relativeTimestampUs = Math.max(0, frame.timestampUs() - firstTimestampUs);
+        long logicalTimestampUs = logicalPlaybackBaseUs + relativeTimestampUs;
+        long targetTimeNs = playbackStartNs + relativeTimestampUs * 1_000L;
+
+        return new PreparedFrame(
+                frame.image(),
+                frame.frameNumber(),
+                frame.timestampUs(),
+                logicalTimestampUs,
+                targetTimeNs,
+                frame.preparedAtNs());
     }
 
     // This is called on a heart beat by the GUI thread. We want to be co-operative here by (a) not blocking, and (b)
@@ -366,6 +329,7 @@ public class VideoPlayerModel {
         }
 
         // Task (1)
+        engine.drainAudio(this::queueAudio);
         writeDueAudio(now);
 
         // Task (2)
@@ -414,15 +378,12 @@ public class VideoPlayerModel {
         notifyFrameReady(frame.image());
     }
 
-    private void queueAudio(long timestampUs, Frame frame) {
+    private void queueAudio(PlaybackEngine.AudioPacket audio) {
         if (!audioOutputEnabled || audioPlayer == null) {
             return;
         }
 
-        byte[] samples = audioPlayer.copySamples(frame);
-        if (samples.length > 0) {
-            pendingAudio.add(new PendingAudio(timestampUs, samples));
-        }
+        pendingAudio.add(new PendingAudio(audio.timestampUs(), audio.samples()));
     }
 
     private void writeDueAudio(long now) {
@@ -486,40 +447,13 @@ public class VideoPlayerModel {
         playbackStartNs = 0;
         pauseStartedNs = 0;
         audioAvailable = false;
-        frameProcessorsInitialised = false;
 
         if (audioPlayer != null) {
             audioPlayer.close();
             audioPlayer = null;
         }
 
-        if (grabber != null) {
-            try {
-                grabber.stop();
-            } catch (Exception e) {
-                // The resource is being closed; there is no useful recovery action.
-            }
-            try {
-                grabber.close();
-            } catch (Exception e) {
-                // The resource is being closed; there is no useful recovery action.
-            }
-            grabber = null;
-        }
-
-        if (converter != null) {
-            converter.close();
-            converter = null;
-        }
-    }
-
-    private String mediaName(File file) {
-        String fileName = file.getName();
-        int extensionStart = fileName.lastIndexOf('.');
-        if (extensionStart <= 0) {
-            return fileName;
-        }
-        return fileName.substring(0, extensionStart);
+        engine.close();
     }
 
     private long clampSeekTimestamp(long timestampUs) {
@@ -543,25 +477,6 @@ public class VideoPlayerModel {
         }
 
         return Math.max(0, durationUs - frameDurationUs);
-    }
-
-    private void processFrame(Frame frame, InfoFrame info) throws Exception {
-        for (FrameProcessor processor : frameProcessors) {
-            processor.process(frame, info);
-        }
-    }
-
-    private void initialiseFrameProcessors(InfoVideo videoInfo) throws Exception {
-        for (FrameProcessor processor : frameProcessors) {
-            processor.initialise(videoInfo);
-        }
-    }
-
-    private Frame grabFrame() throws Exception {
-        if (audioAvailable) {
-            return grabber.grab();
-        }
-        return grabber.grabImage();
     }
 
     private void flushAudioOutput() {
