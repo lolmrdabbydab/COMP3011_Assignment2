@@ -4,7 +4,7 @@
  * 
  * Authors:
  *   1. Simon Ratcliffe, in collaboration with GPT-5.6 Terra
- *   2. <student name and student number insert here upon modification>
+ *   2. Thai Le, a1919965
  *
  * Copyright 2026 Simon Ratcliffe
  */
@@ -33,7 +33,8 @@ public class FrameJitterer extends FrameProcessor {
 
     private final int instanceIndex;
     private int mediaSeed;
-    private byte[] sourcePixels;
+    // One copy buffer per thread: a shared one let concurrent frames overwrite each other's source pixels
+    private final ThreadLocal<byte[]> sourcePixelsPerThread = new ThreadLocal<>();
     private byte[] blackRow;
 
     public FrameJitterer() {
@@ -46,9 +47,7 @@ public class FrameJitterer extends FrameProcessor {
         super.initialise(videoInfo);
         mediaSeed = saltedMediaSeed(videoInfo.mediaName(), instanceIndex + SEED_SALT);
 
-        int frameBytes = videoInfo.imageStride() * videoInfo.imageHeight();
         int widthBytes = videoInfo.imageWidth() * videoInfo.imageChannels();
-        sourcePixels = new byte[frameBytes];
         blackRow = new byte[widthBytes];
     }
 
@@ -130,6 +129,7 @@ public class FrameJitterer extends FrameProcessor {
         int frameBytes = stride * height;
         int widthBytes = width * channels;
 
+        byte[] sourcePixels = sourcePixelsFor(frameBytes);
         ByteBuffer source = pixels.duplicate();
         source.clear();
         source.get(sourcePixels, 0, frameBytes);
@@ -162,5 +162,15 @@ public class FrameJitterer extends FrameProcessor {
             destination.position(destinationIndex);
             destination.put(sourcePixels, sourceIndex, rowBytesToCopy);
         }
+    }
+
+    // Reallocated when the frame size changes, e.g. after initialise for a different video
+    private byte[] sourcePixelsFor(int frameBytes) {
+        byte[] buffer = sourcePixelsPerThread.get();
+        if (buffer == null || buffer.length != frameBytes) {
+            buffer = new byte[frameBytes];
+            sourcePixelsPerThread.set(buffer);
+        }
+        return buffer;
     }
 }

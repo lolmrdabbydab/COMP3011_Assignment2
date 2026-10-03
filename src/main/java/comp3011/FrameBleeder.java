@@ -4,7 +4,7 @@
  * 
  * Authors:
  *   1. Simon Ratcliffe, in collaboration with GPT-5.6 Terra
- *   2. <student name and student number insert here upon modification>
+ *   2. Thai Le, a1919965
  *
  * Copyright 2026 Simon Ratcliffe
  */
@@ -36,9 +36,8 @@ public class FrameBleeder extends FrameProcessor {
 
     private int maskWidth;
     private int maskHeight;
-    private double[] brightMask;
-    private double[] horizontalBlurMask;
-    private double[] blurredMask;
+    // One set of working masks per thread: shared masks let concurrent frames blur each other's light
+    private final ThreadLocal<BleedMasks> masksPerThread = new ThreadLocal<>();
     private int[] xMaskLeft;
     private double[] xMaskBlend;
     private int[] yMaskTop;
@@ -54,9 +53,6 @@ public class FrameBleeder extends FrameProcessor {
 
         maskWidth = (videoInfo.imageWidth() + MASK_BLOCK_SIZE - 1) / MASK_BLOCK_SIZE;
         maskHeight = (videoInfo.imageHeight() + MASK_BLOCK_SIZE - 1) / MASK_BLOCK_SIZE;
-        brightMask = new double[maskWidth * maskHeight];
-        horizontalBlurMask = new double[brightMask.length];
-        blurredMask = new double[brightMask.length];
         buildSamplingLookups();
     }
 
@@ -78,9 +74,21 @@ public class FrameBleeder extends FrameProcessor {
             throw new Exception("FrameBleeder requires at least three image channels");
         }
 
-        buildBrightMask(pixels);
-        blurBrightMask();
-        applyBleed(pixels);
+        BleedMasks masks = masksForCurrentThread();
+        buildBrightMask(pixels, masks.brightMask());
+        blurBrightMask(masks);
+        applyBleed(pixels, masks.blurredMask());
+    }
+
+    // Reallocated when the mask size changes, e.g. after initialise for a different video
+    private BleedMasks masksForCurrentThread() {
+        int maskLength = maskWidth * maskHeight;
+        BleedMasks masks = masksPerThread.get();
+        if (masks == null || masks.brightMask().length != maskLength) {
+            masks = new BleedMasks(new double[maskLength], new double[maskLength], new double[maskLength]);
+            masksPerThread.set(masks);
+        }
+        return masks;
     }
 
     private void buildSamplingLookups() {
@@ -117,7 +125,7 @@ public class FrameBleeder extends FrameProcessor {
         }
     }
 
-    private void buildBrightMask(ByteBuffer pixels) {
+    private void buildBrightMask(ByteBuffer pixels, double[] brightMask) {
         int width = videoInfo.imageWidth();
         int height = videoInfo.imageHeight();
         int channels = videoInfo.imageChannels();
@@ -159,9 +167,9 @@ public class FrameBleeder extends FrameProcessor {
         return Math.pow(normalised, BLEED_GAMMA);
     }
 
-    private void blurBrightMask() {
-        blurHorizontally(brightMask, horizontalBlurMask);
-        blurVertically(horizontalBlurMask, blurredMask);
+    private void blurBrightMask(BleedMasks masks) {
+        blurHorizontally(masks.brightMask(), masks.horizontalBlurMask());
+        blurVertically(masks.horizontalBlurMask(), masks.blurredMask());
     }
 
     private void blurHorizontally(double[] source, double[] destination) {
@@ -199,7 +207,7 @@ public class FrameBleeder extends FrameProcessor {
         }
     }
 
-    private void applyBleed(ByteBuffer pixels) {
+    private void applyBleed(ByteBuffer pixels, double[] blurredMask) {
         int width = videoInfo.imageWidth();
         int height = videoInfo.imageHeight();
         int channels = videoInfo.imageChannels();
@@ -209,7 +217,7 @@ public class FrameBleeder extends FrameProcessor {
             int rowStart = y * stride;
 
             for (int x = 0; x < width; x++) {
-                double bleedStrength = sampleBlurredMask(x, y);
+                double bleedStrength = sampleBlurredMask(blurredMask, x, y);
                 if (bleedStrength <= 0.0) {
                     continue;
                 }
@@ -226,7 +234,7 @@ public class FrameBleeder extends FrameProcessor {
         }
     }
 
-    private double sampleBlurredMask(int x, int y) {
+    private double sampleBlurredMask(double[] blurredMask, int x, int y) {
         int x0 = xMaskLeft[x];
         int x1 = Math.min(x0 + 1, maskWidth - 1);
         double xBlend = xMaskBlend[x];
@@ -254,5 +262,9 @@ public class FrameBleeder extends FrameProcessor {
 
     private double lerp(double a, double b, double blend) {
         return a + (b - a) * blend;
+    }
+
+    // Every element is rewritten for each frame, so a thread can reuse its masks frame after frame
+    private record BleedMasks(double[] brightMask, double[] horizontalBlurMask, double[] blurredMask) {
     }
 }

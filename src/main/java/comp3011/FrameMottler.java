@@ -4,7 +4,7 @@
  * 
  * Authors:
  *   1. Simon Ratcliffe, in collaboration with GPT-5.6 Terra
- *   2. <student name and student number insert here upon modification>
+ *   2. Thai Le, a1919965
  *
  * Copyright 2026 Simon Ratcliffe
  */
@@ -23,7 +23,8 @@ import org.bytedeco.javacv.Frame;
  * <p>
  * Initialisation builds multi-scale noise fields and colour lookup tables.
  * {@link #process(Frame, InfoFrame)} samples those fields in image blocks and
- * applies the selected channel scales through {@link #applyMottleBlock(ByteBuffer, int, int, int, int, int, int)}.
+ * applies the selected channel scales through
+ * {@link #applyMottleBlock(ByteBuffer, int, int, int, int, int, int, BlockScaleIndices)}.
  * </p>
  */
 public class FrameMottler extends FrameProcessor {
@@ -58,9 +59,8 @@ public class FrameMottler extends FrameProcessor {
 
     private final int instanceIndex;
     private int mediaSeed;
-    private int cachedDamageMaskSegment = Integer.MIN_VALUE;
-    private double[] damageMaskA;
-    private double[] damageMaskB;
+    // Segment & its masks replaced as one immutable value, so no thread pairs one segment's number w/ another's masks
+    private volatile DamageMasks cachedDamageMasks;
     private int[] xGridLeft;
     private double[] xGridBlend;
     private int[] yGridTop;
@@ -68,9 +68,6 @@ public class FrameMottler extends FrameProcessor {
     private byte[][] scaleLookups;
     private double minimumScale;
     private double maximumScale;
-    private int blockBlueScaleIndex;
-    private int blockGreenScaleIndex;
-    private int blockRedScaleIndex;
 
     public FrameMottler() {
         super();
@@ -81,6 +78,8 @@ public class FrameMottler extends FrameProcessor {
     public void initialise(InfoVideo videoInfo) throws Exception {
         super.initialise(videoInfo);
         mediaSeed = saltedMediaSeed(videoInfo.mediaName(), instanceIndex + SEED_SALT);
+        // Cleared because the masks derive from the media seed, which changes w/ a different video
+        cachedDamageMasks = null;
         buildSamplingLookups();
         buildScaleLookups();
     }
@@ -107,9 +106,9 @@ public class FrameMottler extends FrameProcessor {
         double[] stainField = buildMultiScaleNoiseField(info.frameNumber(), STAIN_FIELD_SALT);
         int damageMaskSegment = info.frameNumber() / DAMAGE_MASK_BLEND_FRAMES;
         double damageMaskBlend = (info.frameNumber() % DAMAGE_MASK_BLEND_FRAMES) / (double) DAMAGE_MASK_BLEND_FRAMES;
-        ensureDamageMaskFields(damageMaskSegment);
+        DamageMasks damageMasks = damageMasksFor(damageMaskSegment);
 
-        mottleFrame(pixels, brightnessField, stainField, damageMaskBlend);
+        mottleFrame(pixels, brightnessField, stainField, damageMasks, damageMaskBlend);
     }
 
     private void buildSamplingLookups() {
@@ -171,14 +170,17 @@ public class FrameMottler extends FrameProcessor {
         }
     }
 
-    private void ensureDamageMaskFields(int segment) {
-        if (segment == cachedDamageMaskSegment) {
-            return;
+    // Racing threads may both rebuild a segment; the masks are deterministic, so either result is correct
+    private DamageMasks damageMasksFor(int segment) {
+        DamageMasks masks = cachedDamageMasks;
+        if (masks == null || masks.segment() != segment) {
+            masks = new DamageMasks(
+                    segment,
+                    buildNoiseField(segment, DAMAGE_MASK_SALT, DAMAGE_MASK_SMOOTHING_PASSES),
+                    buildNoiseField(segment + 1, DAMAGE_MASK_SALT, DAMAGE_MASK_SMOOTHING_PASSES));
+            cachedDamageMasks = masks;
         }
-
-        cachedDamageMaskSegment = segment;
-        damageMaskA = buildNoiseField(segment, DAMAGE_MASK_SALT, DAMAGE_MASK_SMOOTHING_PASSES);
-        damageMaskB = buildNoiseField(segment + 1, DAMAGE_MASK_SALT, DAMAGE_MASK_SMOOTHING_PASSES);
+        return masks;
     }
 
     private double[] buildMultiScaleNoiseField(int frameNumber, int fieldSalt) {
@@ -273,11 +275,13 @@ public class FrameMottler extends FrameProcessor {
             ByteBuffer pixels,
             double[] brightnessField,
             double[] stainField,
+            DamageMasks damageMasks,
             double damageMaskBlend) {
         int height = videoInfo.imageHeight();
         int width = videoInfo.imageWidth();
         int channels = videoInfo.imageChannels();
         int stride = videoInfo.imageStride();
+        BlockScaleIndices blockScales = new BlockScaleIndices();
 
         for (int blockY = 0; blockY < height; blockY += EFFECT_BLOCK_SIZE) {
             int blockYEnd = Math.min(blockY + EFFECT_BLOCK_SIZE, height);
@@ -292,7 +296,9 @@ public class FrameMottler extends FrameProcessor {
                         sampleY,
                         brightnessField,
                         stainField,
-                        damageMaskBlend)) {
+                        damageMasks,
+                        damageMaskBlend,
+                        blockScales)) {
                     continue;
                 }
 
@@ -303,7 +309,8 @@ public class FrameMottler extends FrameProcessor {
                         blockY,
                         blockYEnd,
                         channels,
-                        stride);
+                        stride,
+                        blockScales);
             }
         }
     }
@@ -313,8 +320,10 @@ public class FrameMottler extends FrameProcessor {
             int y,
             double[] brightnessField,
             double[] stainField,
-            double damageMaskBlend) {
-        double damageStrength = sampleDamageMask(x, y, damageMaskBlend);
+            DamageMasks damageMasks,
+            double damageMaskBlend,
+            BlockScaleIndices blockScales) {
+        double damageStrength = sampleDamageMask(damageMasks, x, y, damageMaskBlend);
         if (damageStrength <= 0.0) {
             return false;
         }
@@ -322,13 +331,13 @@ public class FrameMottler extends FrameProcessor {
         double brightness = smoothstep(sampleField(brightnessField, x, y));
         double stain = smoothstep(sampleField(stainField, x, y));
 
-        setBlockScaleIndices(brightness, stain, damageStrength);
+        setBlockScaleIndices(brightness, stain, damageStrength, blockScales);
         return true;
     }
 
-    private double sampleDamageMask(int x, int y, double damageMaskBlend) {
-        double maskA = sampleField(damageMaskA, x, y);
-        double maskB = sampleField(damageMaskB, x, y);
+    private double sampleDamageMask(DamageMasks damageMasks, int x, int y, double damageMaskBlend) {
+        double maskA = sampleField(damageMasks.maskA(), x, y);
+        double maskB = sampleField(damageMasks.maskB(), x, y);
         double mask = smoothstep(lerp(maskA, maskB, damageMaskBlend));
         return smoothstep((mask - DAMAGE_MASK_THRESHOLD) / (1.0 - DAMAGE_MASK_THRESHOLD));
     }
@@ -347,7 +356,11 @@ public class FrameMottler extends FrameProcessor {
         return lerp(top, bottom, yBlend);
     }
 
-    private void setBlockScaleIndices(double brightness, double stain, double damageStrength) {
+    private void setBlockScaleIndices(
+            double brightness,
+            double stain,
+            double damageStrength,
+            BlockScaleIndices blockScales) {
         double brightnessScale;
         if (brightness < 0.5) {
             brightnessScale = 1.0 - (0.5 - brightness) * 2.0 * MAX_DARKEN_PERCENTAGE / 100.0;
@@ -363,9 +376,9 @@ public class FrameMottler extends FrameProcessor {
         double greenScale = brightnessScale * (1.0 + stainStrength * GREEN_STAIN_BOOST_PERCENTAGE / 100.0);
         double redScale = brightnessScale * (1.0 + stainStrength * RED_STAIN_BOOST_PERCENTAGE / 100.0);
 
-        blockBlueScaleIndex = scaleIndex(blueScale);
-        blockGreenScaleIndex = scaleIndex(greenScale);
-        blockRedScaleIndex = scaleIndex(redScale);
+        blockScales.blue = scaleIndex(blueScale);
+        blockScales.green = scaleIndex(greenScale);
+        blockScales.red = scaleIndex(redScale);
     }
 
     private void applyMottleBlock(
@@ -375,10 +388,11 @@ public class FrameMottler extends FrameProcessor {
             int blockY,
             int blockYEnd,
             int channels,
-            int stride) {
-        byte[] blueLookup = scaleLookups[blockBlueScaleIndex];
-        byte[] greenLookup = scaleLookups[blockGreenScaleIndex];
-        byte[] redLookup = scaleLookups[blockRedScaleIndex];
+            int stride,
+            BlockScaleIndices blockScales) {
+        byte[] blueLookup = scaleLookups[blockScales.blue];
+        byte[] greenLookup = scaleLookups[blockScales.green];
+        byte[] redLookup = scaleLookups[blockScales.red];
 
         for (int y = blockY; y < blockYEnd; y++) {
             int rowStart = y * stride;
@@ -413,5 +427,16 @@ public class FrameMottler extends FrameProcessor {
 
     private double clamp(double value, double min, double max) {
         return Math.max(min, Math.min(value, max));
+    }
+
+    // Arrays never written after construction; the volatile field publishes them safely to other threads
+    private record DamageMasks(int segment, double[] maskA, double[] maskB) {
+    }
+
+    // One per process call, so concurrent frames never read each other's chosen block scales
+    private static final class BlockScaleIndices {
+        private int blue;
+        private int green;
+        private int red;
     }
 }
