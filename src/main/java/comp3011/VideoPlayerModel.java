@@ -40,7 +40,9 @@ public class VideoPlayerModel {
     private static final long AUDIO_LEAD_NS = 30_000_000L;
 
     private static final String ENGINE_PROPERTY = "videoplayer.engine";
+    private static final String FRAME_PARALLEL_ENGINE = "frame-parallel";
     private static final String SINGLE_THREADED_ENGINE = "single-threaded";
+    private static final String WORKERS_PROPERTY = "videoplayer.workers";
 
     private final PlaybackEngine<Image> engine;
     private final Queue<PendingAudio> pendingAudio = new ArrayDeque<>();
@@ -107,12 +109,27 @@ public class VideoPlayerModel {
 
     // Engine chosen by system property, not a CLI option, so the help text stays exactly as specified
     private static PlaybackEngine<Image> createPlaybackEngine(List<FrameProcessor> frameProcessors) {
-        String engineName = System.getProperty(ENGINE_PROPERTY, SINGLE_THREADED_ENGINE);
-        if (SINGLE_THREADED_ENGINE.equals(engineName)) {
-            return new SingleThreadedEngine<>(frameProcessors, JavaFXFrameConverter::new);
+        String engineName = System.getProperty(ENGINE_PROPERTY, FRAME_PARALLEL_ENGINE);
+        return switch (engineName) {
+            case FRAME_PARALLEL_ENGINE ->
+                    new FrameParallelEngine<>(frameProcessors, JavaFXFrameConverter::new, workerCount());
+            case SINGLE_THREADED_ENGINE -> new SingleThreadedEngine<>(frameProcessors, JavaFXFrameConverter::new);
+            default -> throw new IllegalArgumentException("Unknown " + ENGINE_PROPERTY + " '" + engineName
+                    + "', expected '" + FRAME_PARALLEL_ENGINE + "' or '" + SINGLE_THREADED_ENGINE + "'");
+        };
+    }
+
+    // A typo must stop the player loudly, never fall back silently to some other worker count
+    private static int workerCount() {
+        String value = System.getProperty(WORKERS_PROPERTY);
+        if (value == null) {
+            return FrameParallelEngine.defaultWorkerCount();
         }
-        throw new IllegalArgumentException(
-                "Unknown " + ENGINE_PROPERTY + " '" + engineName + "', expected '" + SINGLE_THREADED_ENGINE + "'");
+        int workers = Integer.parseInt(value.trim());
+        if (workers < 1) {
+            throw new IllegalArgumentException(WORKERS_PROPERTY + " must be at least 1, was " + workers);
+        }
+        return workers;
     }
 
     public void play(File file) {
@@ -161,7 +178,7 @@ public class VideoPlayerModel {
 
     public void toggleAudioOutput() {
         audioOutputEnabled = !audioOutputEnabled;
-        pendingAudio.clear();
+        // Queued audio is kept: decoded ahead of time, it is what plays the instant sound returns
         flushAudioOutput();
         notifyAudioOutputStateChanged();
     }
@@ -343,12 +360,14 @@ public class VideoPlayerModel {
         // to replace this whole block with simple linear control flow logic
         // such as: if (!pauseRequested && preparedFrame == null) prepareNextFrame();
         // to compare.
-        if (!pauseRequested && preparedFrame == null && !prepareNextFrameQueued) {
+        // A paused player still prepares the first frame after a seek, as the original did synchronously
+        boolean firstFramePending = firstTimestampUs == NO_SEEK_REQUEST;
+        if ((!pauseRequested || firstFramePending) && preparedFrame == null && !prepareNextFrameQueued) {
             prepareNextFrameQueued = true;
             Platform.runLater(() -> {
                 prepareNextFrameQueued = false;
 
-                if (!pauseRequested) {
+                if (!pauseRequested || firstTimestampUs == NO_SEEK_REQUEST) {
                     prepareNextFrame();
                 }
             });
@@ -379,7 +398,7 @@ public class VideoPlayerModel {
     }
 
     private void queueAudio(PlaybackEngine.AudioPacket audio) {
-        if (!audioOutputEnabled || audioPlayer == null) {
+        if (audioPlayer == null) {
             return;
         }
 
@@ -388,7 +407,7 @@ public class VideoPlayerModel {
 
     private void writeDueAudio(long now) {
         // Handle some obvious early exits
-        if (!audioOutputEnabled || audioPlayer == null) {
+        if (audioPlayer == null) {
             pendingAudio.clear();
             return;
         }
@@ -398,6 +417,13 @@ public class VideoPlayerModel {
 
         // Here is the real time dependent logic
         long dueTimestampUs = firstTimestampUs + (now + AUDIO_LEAD_NS - playbackStartNs) / 1_000L;
+        // Muted audio still falls due silently, so unmuting resumes at the current position w/o a burst
+        if (!audioOutputEnabled) {
+            while (!pendingAudio.isEmpty() && pendingAudio.peek().timestampUs() <= dueTimestampUs) {
+                pendingAudio.remove();
+            }
+            return;
+        }
         while (!pendingAudio.isEmpty()) {
             PendingAudio audio = pendingAudio.peek();
             if (audio.timestampUs() > dueTimestampUs) {
