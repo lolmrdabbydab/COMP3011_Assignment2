@@ -137,27 +137,13 @@ class SharedEffectConcurrencyTest {
 
     // -= Frames =-
     private long processFrame(FrameProcessor effect, Frame workingFrame, int frameNumber) throws Exception {
-        fillSyntheticPixels(workingFrame, frameNumber);
+        SyntheticClip.fillPixels(workingFrame, frameNumber);
         effect.process(workingFrame, new InfoFrame(frameNumber, (long) frameNumber * FRAME_DURATION_US));
         return checksum(workingFrame);
     }
 
     private static Frame newFrame(int width, int height) {
         return new Frame(width, height, Frame.DEPTH_UBYTE, 3);
-    }
-
-    // Deterministic moving gradients that reach full brightness, so FrameBleeder's threshold (150) is crossed
-    private static void fillSyntheticPixels(Frame frame, int frameNumber) {
-        ByteBuffer pixels = (ByteBuffer) frame.image[0];
-        int stride = frame.imageStride;
-        for (int y = 0; y < frame.imageHeight; y++) {
-            for (int x = 0; x < frame.imageWidth; x++) {
-                int base = y * stride + x * 3;
-                pixels.put(base, (byte) (x * 7 + y * 3 + frameNumber * 5));
-                pixels.put(base + 1, (byte) (x * 3 + y * 11 + frameNumber * 2));
-                pixels.put(base + 2, (byte) ((x ^ y) + frameNumber * 13));
-            }
-        }
     }
 
     private static long checksum(Frame frame) {
@@ -169,7 +155,7 @@ class SharedEffectConcurrencyTest {
     private static boolean changesAtLeastOneFrame(long[] processedChecksums) {
         Frame untouched = newFrame(WIDTH, HEIGHT);
         for (int frameNumber = 0; frameNumber < FRAME_COUNT; frameNumber++) {
-            fillSyntheticPixels(untouched, frameNumber);
+            SyntheticClip.fillPixels(untouched, frameNumber);
             if (checksum(untouched) != processedChecksums[frameNumber]) {
                 return true;
             }

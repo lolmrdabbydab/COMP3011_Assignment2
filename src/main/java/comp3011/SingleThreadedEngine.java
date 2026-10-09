@@ -20,7 +20,6 @@ import java.util.function.Supplier;
 import org.bytedeco.javacv.FFmpegFrameGrabber;
 import org.bytedeco.javacv.Frame;
 import org.bytedeco.javacv.FrameConverter;
-import org.bytedeco.javacv.FrameGrabber;
 
 // Original cooperative design moved out of VideoPlayerModel; kept as the reference engine for performance comparison
 // Thread safety: confined to the caller's thread (JavaFX in the player), so it shares nothing & needs no locks
@@ -34,7 +33,6 @@ public class SingleThreadedEngine<T> implements PlaybackEngine<T> {
     private FrameConverter<T> converter; // Takes Frame objects to the display type, e.g. JavaFX Image objects.
     private String mediaName;
     private double frameRate;
-    private int videoFrameDurationUs;
     private int totalVideoFrames;
     private boolean audioAvailable;
     private boolean frameProcessorsInitialised;
@@ -49,29 +47,14 @@ public class SingleThreadedEngine<T> implements PlaybackEngine<T> {
     @Override
     public MediaInfo open(File videoFile, long startTimestampUs) throws Exception {
         close();
-        mediaName = mediaName(videoFile);
+        mediaName = VideoSource.mediaName(videoFile);
         converter = converterFactory.get();
-        grabber = new FFmpegFrameGrabber(videoFile);
-        grabber.setImageMode(FrameGrabber.ImageMode.COLOR);
-        grabber.setSampleMode(FrameGrabber.SampleMode.SHORT);
-        grabber.start();
+        grabber = VideoSource.start(videoFile);
 
-        frameRate = grabber.getFrameRate();
-        videoFrameDurationUs = frameRate > 0
-                ? (int) Math.round(1_000_000.0 / frameRate)
-                : 0;
+        MediaInfo mediaInfo = VideoSource.describe(grabber);
+        frameRate = mediaInfo.frameRate();
         totalVideoFrames = grabber.getLengthInVideoFrames();
-        audioAvailable = grabber.hasAudio();
-
-        MediaInfo mediaInfo = new MediaInfo(
-                grabber.getImageWidth(),
-                grabber.getImageHeight(),
-                frameRate,
-                videoFrameDurationUs,
-                grabber.getLengthInTime(),
-                audioAvailable,
-                grabber.getSampleRate(),
-                grabber.getAudioChannels());
+        audioAvailable = mediaInfo.hasAudio();
 
         if (startTimestampUs > 0) {
             grabber.setTimestamp(startTimestampUs);
@@ -109,18 +92,8 @@ public class SingleThreadedEngine<T> implements PlaybackEngine<T> {
             }
 
             if (!frameProcessorsInitialised) {
-                initialiseFrameProcessors(new InfoVideo(
-                        mediaName,
-                        totalVideoFrames,
-                        frame.imageWidth,
-                        frame.imageHeight,
-                        frame.imageDepth,
-                        frame.imageChannels,
-                        frame.imageStride,
-                        frameRate,
-                        (int) Math.round(frameRate),
-                        videoFrameDurationUs,
-                        grabber.getPixelFormat()));
+                initialiseFrameProcessors(VideoSource.videoInfo(
+                        mediaName, totalVideoFrames, frame, frameRate, grabber.getPixelFormat()));
                 frameProcessorsInitialised = true;
             }
 
@@ -189,14 +162,5 @@ public class SingleThreadedEngine<T> implements PlaybackEngine<T> {
         for (FrameProcessor processor : frameProcessors) {
             processor.initialise(videoInfo);
         }
-    }
-
-    private String mediaName(File file) {
-        String fileName = file.getName();
-        int extensionStart = fileName.lastIndexOf('.');
-        if (extensionStart <= 0) {
-            return fileName;
-        }
-        return fileName.substring(0, extensionStart);
     }
 }
