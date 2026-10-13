@@ -181,7 +181,9 @@ public class FrameParallelEngine<T> implements PlaybackEngine<T> {
         // Thread.start() publishes the grabber & fields above; from then on only the decoder touches them
         void startThreads() {
             threads.add(Thread.ofPlatform().daemon().name("frame-decoder").start(this::decode));
-            Thread.Builder workerBuilder = Thread.ofPlatform().daemon().name("frame-worker-", 0);
+            // Below the JavaFX & render threads, so a saturated machine still repaints every frame (Windows honours this)
+            Thread.Builder workerBuilder =
+                    Thread.ofPlatform().daemon().priority(Thread.MIN_PRIORITY).name("frame-worker-", 0);
             for (int index = 0; index < workerCount; index++) {
                 threads.add(workerBuilder.start(this::work));
             }
