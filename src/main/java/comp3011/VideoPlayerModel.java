@@ -122,7 +122,8 @@ public class VideoPlayerModel {
     // A typo must stop the player loudly, never fall back silently to some other worker count
     private static int workerCount() {
         String value = System.getProperty(WORKERS_PROPERTY);
-        if (value == null) {
+        // "auto" is the pom's default, handed over by javafx:run when no count is given
+        if (value == null || value.trim().equals("auto")) {
             return FrameParallelEngine.defaultWorkerCount();
         }
         int workers = Integer.parseInt(value.trim());
@@ -340,6 +341,7 @@ public class VideoPlayerModel {
     // (2) display a frame if it is due and (3) prepare the next frame if we're in the window after the previous frame
     // has gone to the display. We don't buffer frames here, just handling them one at a time. Not a great architecture,
     // living on the edge a bit, but can't do much better on a single thread.
+    // The frame-parallel engine does buffer ahead on its own threads; this describes the single-threaded engine
     private void pumpPlayback(long now) {
         if (!playbackOpen) {
             return;
@@ -360,6 +362,7 @@ public class VideoPlayerModel {
         // to replace this whole block with simple linear control flow logic
         // such as: if (!pauseRequested && preparedFrame == null) prepareNextFrame();
         // to compare.
+        // Only the single-threaded engine prepares slowly here; the frame-parallel engine's poll returns at once
         // A paused player still prepares the first frame after a seek, as the original did synchronously
         boolean firstFramePending = firstTimestampUs == NO_SEEK_REQUEST;
         if ((!pauseRequested || firstFramePending) && preparedFrame == null && !prepareNextFrameQueued) {

@@ -70,7 +70,7 @@ class PlayerLoadComparisonIT {
             assertTrue(frameParallelFps >= REAL_TIME_FPS, "at " + stackSize
                     + " effects the original fell behind real time and so did the frame-parallel engine" + table);
         } else {
-            // One or two cores leave too little to run in parallel; the new engine must at least not be slower
+            // One or two cores leave too little for parallel work; the new engine must not be slower
             assertTrue(frameParallelFps >= 0.9 * singleThreadedFps,
                     "the frame-parallel engine was slower than the original on " + cores + " cores" + table);
         }
@@ -98,6 +98,8 @@ class PlayerLoadComparisonIT {
     // Same property as the player, so a sweep or a "can it fail" run can force any worker count
     private static int workerCount() {
         String value = System.getProperty(WORKERS_PROPERTY);
-        return value == null ? FrameParallelEngine.defaultWorkerCount() : Integer.parseInt(value.trim());
+        return value == null || value.trim().equals("auto")
+                ? FrameParallelEngine.defaultWorkerCount()
+                : Integer.parseInt(value.trim());
     }
 }

@@ -22,6 +22,9 @@
     <javafx.version>26.0.2</javafx.version>
     <javacv.version>1.5.13</javacv.version>
     <junit.version>5.13.4</junit.version>
+    <!-- Player engine & worker count; override w/ -D on the mvn command line (see README) -->
+    <videoplayer.engine>frame-parallel</videoplayer.engine>
+    <videoplayer.workers>auto</videoplayer.workers>
   </properties>
 
   <dependencies>
@@ -75,6 +78,9 @@
             <options>
                 <option>--enable-native-access=javafx.graphics</option>
                 <option>--enable-native-access=ALL-UNNAMED</option>
+                <!-- javafx:run starts a separate JVM, so the engine settings must be handed over here -->
+                <option>-Dvideoplayer.engine=${videoplayer.engine}</option>
+                <option>-Dvideoplayer.workers=${videoplayer.workers}</option>
             </options>
         </configuration>
       </plugin>

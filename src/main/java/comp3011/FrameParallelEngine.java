@@ -267,6 +267,7 @@ public class FrameParallelEngine<T> implements PlaybackEngine<T> {
                         continue;
                     }
                     copyPixels(frame, buffer);
+                    // Cannot block: the queue holds as many items as the pool has buffers
                     workQueue.put(new WorkItem(decodeGeneration, sequence++, buffer, frameNumber, timestampUs));
                 }
             } catch (InterruptedException e) {

@@ -23,6 +23,7 @@ import org.bytedeco.javacv.FrameConverter;
 
 // Original cooperative design moved out of VideoPlayerModel; kept as the reference engine for performance comparison
 // Thread safety: confined to the caller's thread (JavaFX in the player), so it shares nothing & needs no locks
+// Chosen only via -Dvideoplayer.engine=single-threaded; isolated behind PlaybackEngine so the two designs never mix
 public class SingleThreadedEngine<T> implements PlaybackEngine<T> {
     private final List<FrameProcessor> frameProcessors;
     private final Supplier<? extends FrameConverter<T>> converterFactory;
